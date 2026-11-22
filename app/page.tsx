@@ -3719,6 +3719,7 @@ export default function Home() {
       p: CatalogPart,
       position: THREE.Vector3,
       rotation?: THREE.Quaternion,
+      attachToScene = true,
     ): Promise<Piece | null> => {
       const counterpartId = turntableCounterpart[p.part.toLowerCase()];
       if (counterpartId && !p.embeddedGeometry && !state.bulkLoading) {
@@ -3905,13 +3906,14 @@ export default function Home() {
           };
         wrapper.userData.piece = piece;
         wrapper.userData.connectorReach = connectorMapReach(connectors);
-        wrapper.visible = !state.bulkLoading;
-        state.pieces.push(piece);
-        scene.add(wrapper);
         if (!rotation) {
           const box = new THREE.Box3().setFromObject(wrapper);
           wrapper.position.y -= box.min.y;
         }
+        if (!attachToScene) return piece;
+        wrapper.visible = !state.bulkLoading;
+        state.pieces.push(piece);
+        scene.add(wrapper);
         if (!state.bulkLoading) {
           setCount(state.pieces.length);
           setMessage(
@@ -6827,45 +6829,28 @@ export default function Home() {
       );
     };
 
-    const restoreProjectDocument = async (document: SimStudioProjectDocument) => {
-      if (state.running) return;
-      setMapUpdates((current) =>
-        current.flatMap((candidate) => {
-          const sources = candidate.sources.filter((source) => source !== "project");
-          return sources.length ? [{ ...candidate, sources }] : [];
-        }),
-      );
+    const restoreProjectDocument = async (
+      document: SimStudioProjectDocument,
+      beforeReplace?: () => Promise<void>,
+    ) => {
+      if (state.running || state.bulkLoading) throw new Error("Editor is busy");
       restoringProject = true;
       projectRestoringRef.current = true;
       recoveryGeneration++;
       if (recoveryTimer) window.clearTimeout(recoveryTimer);
       state.bulkLoading = true;
-      state.disposeRenderBatches();
-      state.pieces.forEach((piece) => {
-        scene.remove(piece.mesh);
-        disposeLock(piece);
-      });
-      state.pieces = [];
-      state.connections = [];
-      state.connectionModes.clear();
-      state.gearLinks = [];
-      state.rubberBands.forEach((band) => {
-        scene.remove(band.line);
-        if (band.markers) scene.remove(band.markers);
-        if (band.visual) scene.remove(band.visual);
-        disposeRubberBand(band);
-      });
-      state.rubberBands = [];
-      state.selected = undefined;
-      state.selectedPieces.clear();
-      projectMapBaselinesRef.current = { ...(document.mapBaselines ?? {}) };
-      const piecesById = new Map<string, Piece>(),
+      const pieces: Piece[] = [],
+        piecesById = new Map<string, Piece>(),
+        connectionModes: AppState["connectionModes"] = new Map(),
+        projectMapBaselines = { ...document.mapBaselines },
         projectMapUpdateCandidates = new Map<string, MapUpdateCandidate>();
       let projectHasAutomaticMapUpdate = false;
       try {
         for (const saved of document.pieces) {
           const asset = document.assets[saved.asset];
           if (!asset) throw new Error(`Missing embedded asset ${saved.asset}`);
+          if (typeof saved.catalog.part !== "string" || !saved.catalog.part.trim())
+            throw new Error(`Missing catalog reference for piece ${saved.id}`);
           const catalog = {
               ...(saved.catalog as unknown as CatalogPart),
               embeddedGeometry: asset,
@@ -6876,13 +6861,15 @@ export default function Home() {
               catalog,
               new THREE.Vector3().fromArray(saved.position),
               new THREE.Quaternion().fromArray(saved.rotation),
+              false,
             );
           if (!piece) throw new Error(`Could not restore ${catalog.part}`);
           piece.mesh.scale.fromArray(saved.scale);
           piece.connectors = connectorDefaultsForPart(
-            saved.part,
+            piece.part,
             saved.connectors.map(loadConnector),
           );
+          piece.mesh.userData.connectorReach = connectorMapReach(piece.connectors);
           piece.colliders = saved.colliders.map(loadCollider);
           piece.mapProvenance = normalizeMapProvenanceSnapshot(saved.mapProvenance);
           piece.gearColliders = saved.gearColliders.map(loadCollider);
@@ -6898,12 +6885,8 @@ export default function Home() {
           piece.rotationPivotKey = saved.rotationPivotKey;
           piece.gearDirectionLock = saved.gearDirectionLock;
           piece.gearMotor = saved.gearMotor;
-          piece.mesh.visible = true;
           piece.mesh.updateMatrixWorld(true);
-          if (piece.fixed) {
-            piece.lockSprite = makeLock();
-            scene.add(piece.lockSprite);
-          }
+          pieces.push(piece);
           piecesById.set(saved.id, piece);
 
           const mapKey = correctionStorageKeyFor(piece),
@@ -6916,7 +6899,7 @@ export default function Home() {
                 specialGear: piece.specialGear,
               },
               actualMap = fingerprintMapBundle(actualBundle);
-            let baseline = projectMapBaselinesRef.current[mapKey];
+            let baseline = projectMapBaselines[mapKey];
             if (!baseline) {
               const browserBaseline = readStoredMapBaseline(localStorage, mapKey),
                 browserActual = fingerprintMapBundle(
@@ -6932,7 +6915,7 @@ export default function Home() {
                   ? browserBaseline
                   : currentMap;
             }
-            projectMapBaselinesRef.current[mapKey] = baseline;
+            projectMapBaselines[mapKey] = baseline;
             const layers = differentMapLayers(currentMap, actualMap),
               automaticLayers = changedMapLayers(baseline, currentMap, actualMap);
             if (automaticLayers.length) projectHasAutomaticMapUpdate = true;
@@ -6951,7 +6934,7 @@ export default function Home() {
             }
           }
         }
-        state.connections = document.connections.flatMap((saved) => {
+        const connections = document.connections.flatMap((saved) => {
           const a = piecesById.get(saved.a),
             b = piecesById.get(saved.b);
           if (!a || !b) return [];
@@ -6985,7 +6968,7 @@ export default function Home() {
               ? new THREE.Vector3().fromArray(saved.localPointB)
               : undefined,
           };
-          state.connectionModes.set(connection.id, {
+          connectionModes.set(connection.id, {
             mode: connection.mode,
             motorSpeed: connection.motorSpeed,
             motorForce: connection.motorForce,
@@ -6996,8 +6979,8 @@ export default function Home() {
           });
           return [connection];
         });
-        restoreLegacyCardanEditorAssemblies(state.pieces, state.connections);
-        state.gearLinks = document.gearLinks.flatMap((saved) => {
+        restoreLegacyCardanEditorAssemblies(pieces, connections);
+        const gearLinks = document.gearLinks.flatMap((saved) => {
           const a = piecesById.get(saved.a),
             b = piecesById.get(saved.b);
           return !a || !b
@@ -7028,10 +7011,43 @@ export default function Home() {
                 },
               ];
         });
+        if (beforeReplace) await beforeReplace();
+
+        setMapUpdates((current) =>
+          current.flatMap((candidate) => {
+            const sources = candidate.sources.filter((source) => source !== "project");
+            return sources.length ? [{ ...candidate, sources }] : [];
+          }),
+        );
+        state.disposeRenderBatches();
+        state.pieces.forEach((piece) => {
+          scene.remove(piece.mesh);
+          disposeLock(piece);
+        });
+        state.rubberBands.forEach((band) => {
+          scene.remove(band.line);
+          if (band.markers) scene.remove(band.markers);
+          if (band.visual) scene.remove(band.visual);
+          disposeRubberBand(band);
+        });
         // Rubber-band simulation is temporarily disabled. Keep legacy project
         // data ignored so the catalog piece remains the single visible and
         // physical object instead of restoring a hidden duplicate.
         state.rubberBands = [];
+        state.selected = undefined;
+        state.selectedPieces.clear();
+        state.pieces = pieces;
+        state.connections = connections;
+        state.connectionModes = connectionModes;
+        state.gearLinks = gearLinks;
+        projectMapBaselinesRef.current = projectMapBaselines;
+        pieces.forEach((piece) => {
+          scene.add(piece.mesh);
+          if (piece.fixed) {
+            piece.lockSprite = makeLock();
+            scene.add(piece.lockSprite);
+          }
+        });
         camera.position.fromArray(document.camera.position);
         camera.quaternion.fromArray(document.camera.quaternion);
         cameraTarget.fromArray(document.camera.target);
@@ -7071,6 +7087,7 @@ export default function Home() {
         state.bulkLoading = false;
         restoringProject = false;
         window.setTimeout(() => {
+          if (restoringProject) return;
           projectRestoringRef.current = false;
           scheduleRecoverySave(true, false);
         }, 50);
@@ -10844,11 +10861,11 @@ export default function Home() {
           ),
           createdAt: now,
           updatedAt: now,
+          savedRevision: document.revision ?? 0,
         };
-      savedProjectRevisionRef.current = importedDocument.revision ?? 0;
-      importedDocument.savedRevision = savedProjectRevisionRef.current;
-      await saveBrowserProject(importedDocument);
-      await state.restoreProjectDocument(importedDocument);
+      await state.restoreProjectDocument(importedDocument, () =>
+        saveBrowserProject(importedDocument),
+      );
       setCurrentProjectSaved(true);
       setProjectDirty(false);
       setProjectNameEditing(false);

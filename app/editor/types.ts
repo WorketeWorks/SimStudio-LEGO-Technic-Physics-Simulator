@@ -398,7 +398,10 @@ export type AppState = {
     name?: string;
     createdAt?: string;
   }) => SimStudioProjectDocument;
-  restoreProjectDocument: (document: SimStudioProjectDocument) => Promise<void>;
+  restoreProjectDocument: (
+    document: SimStudioProjectDocument,
+    beforeReplace?: () => Promise<void>,
+  ) => Promise<void>;
   scheduleRecoverySave: (immediate?: boolean, markDirty?: boolean) => void;
   copySelected: () => boolean;
   pasteClipboard: () => Promise<Piece | null>;
